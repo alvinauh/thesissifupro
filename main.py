@@ -547,6 +547,38 @@ _LABELS = {
 }
 _SEV_LABELS_MS = {"CRITICAL": "KRITIKAL", "MODERATE": "SEDERHANA", "SUGGESTION": "CADANGAN"}
 
+_MS_UI = {
+    "Document": "Dokumen", "Detected As": "Dikesan Sebagai", "Confidence": "Keyakinan",
+    "Author(s)": "Pengarang", "Field": "Bidang", "Institution": "Institusi", "Audit ID": "ID Audit",
+    "Date": "Tarikh", "Report": "Laporan", "Type": "Jenis", "Title": "Tajuk",
+    "1 of 4 — Examiner Audit Report": "1 daripada 4 — Laporan Audit Pemeriksa",
+    "2 of 4 — Annotated Thesis": "2 daripada 4 — Tesis Beranotasi",
+    "3 of 4 — Paragraph Commentary Log": "3 daripada 4 — Log Ulasan Perenggan",
+    "4 of 4 — Structural Alignment Matrix": "4 daripada 4 — Matriks Penjajaran Struktur",
+    "Scopus / Peer-Reviewed Journal Article": "Artikel Jurnal Terindeks Scopus / Dinilai Rakan Sejawat",
+    "Undergraduate Thesis / Final Year Project": "Tesis Sarjana Muda / Projek Tahun Akhir",
+    "Master's Thesis (By Research)": "Tesis Sarjana (Secara Penyelidikan)",
+    "PhD Dissertation": "Disertasi PhD",
+    "HIGH": "TINGGI", "MEDIUM": "SEDERHANA", "LOW": "RENDAH", "UNKNOWN": "TIDAK DIKETAHUI",
+    "NOT FOUND": "Tidak ditemui",
+    "STRONG": "KUKUH", "ACCEPTABLE": "MEMADAI", "WEAK": "LEMAH", "BROKEN": "TERPUTUS",
+    "READY FOR SUBMISSION": "SEDIA DIHANTAR", "PASS": "LULUS",
+    "PASS WITH MINOR CORRECTIONS": "LULUS DENGAN PEMBETULAN KECIL",
+    "MINOR REVISIONS REQUIRED": "SEMAKAN KECIL DIPERLUKAN", "MINOR REVISIONS": "SEMAKAN KECIL",
+    "MAJOR REVISIONS REQUIRED": "SEMAKAN BESAR DIPERLUKAN", "MAJOR REVISIONS": "SEMAKAN BESAR",
+    "REFER (RESUBMIT)": "RUJUK (HANTAR SEMULA)", "RESUBMIT": "HANTAR SEMULA",
+    "REJECT AND REWRITE": "TOLAK DAN TULIS SEMULA", "REJECT": "TOLAK", "FAIL": "GAGAL", "ACCEPT": "TERIMA",
+}
+def ui(text, lang: str):
+    """Translate a fixed UI string (header row, verdict, status) when the report is in Bahasa Melayu."""
+    t = str(text)
+    return _MS_UI.get(t.strip(), t) if lang == "ms" else t
+
+def sec_tag(num, title: str = "") -> str:
+    """'§1.2 Title', or just the title for whole-chapter comments that have no subsection number."""
+    num = str(num or "").strip()
+    return f"§{num} {title}".strip() if num not in ("", "—", "-") else (title or "").strip()
+
 def L(key: str, lang: str) -> str:
     en, ms = _LABELS[key]
     return ms if lang == "ms" else en
@@ -1186,7 +1218,9 @@ def _spine_sample(text: str, chs: list) -> str:
     conclusions are. (text[-3000:] is usually the reference list or appendices.)"""
     real = [c for c in chs if not c.chapter_title.startswith("Section ")]
     if len(real) >= 3:
-        parts = [f"[CHAPTER {real[0].chapter_num}]\n" + real[0].text[:18000]]
+        front = text[:max(0, text.find(real[0].text[:60]))][:1500].strip() if real[0].text[:60] in text else ""
+        parts = ([f"[FRONT MATTER — title page]\n{front}"] if front else [])
+        parts.append(f"[CHAPTER {real[0].chapter_num}]\n" + real[0].text[:18000])
         for c in real[1:-1][:4]:
             parts.append(f"[CHAPTER {c.chapter_num} — opening]\n" + c.text[:5000])
         parts.append(f"[CHAPTER {real[-1].chapter_num} — final chapter]\n" + real[-1].text[:12000])
@@ -2141,7 +2175,7 @@ async def run_examiner(doc_type: str, spine: ThesisSpine, field: str, inst: str,
             top = ([c for c in sub.comments if c.severity=="CRITICAL"][:2] +
                    [c for c in sub.comments if c.severity=="MODERATE"][:1])
             if top:
-                summaries += f"  §{sub.subsection_num} {sub.title[:50]}\n"
+                summaries += f"  {sec_tag(sub.subsection_num, sub.title[:50])}\n"
                 for c in top:
                     link = f" [{c.golden_thread_link}]" if c.golden_thread_link else ""
                     summaries += f"    • ({c.severity}){link} {_shorten(c.issue, 220)}\n"
@@ -2237,9 +2271,9 @@ def _tbl(data, col_widths, styles):
     t.setStyle(TableStyle(styles))
     return t
 
-def meta_box(S, rows):
-    data = [[Paragraph(f'<font name="Helvetica-Bold">{k}</font>',S["Meta"]),
-             Paragraph(str(v),S["Meta"])] for k,v in rows]
+def meta_box(S, rows, lang="en"):
+    data = [[Paragraph(f'<font name="Helvetica-Bold">{ui(k, lang)}</font>',S["Meta"]),
+             Paragraph(ui(v, lang),S["Meta"])] for k,v in rows]
     return _tbl(data,[4*cm,W-5*cm-4*cm],[
         ("BACKGROUND",(0,0),(-1,-1),BOX_BG),("BOX",(0,0),(-1,-1),.5,RULE),
         ("INNERGRID",(0,0),(-1,-1),.3,RULE),("TOPPADDING",(0,0),(-1,-1),5),
@@ -2294,7 +2328,8 @@ def spine_box(S, spine: ThesisSpine, lang: str = "en"):
         _numbered(spine.key_findings, 4),
         _numbered(spine.conclusions, 4),
     ]
-    rows = [(ms if lang == "ms" else en, v) for (en, ms), v in zip(_SPINE_KEYS, vals)]
+    rows = [(ms if lang == "ms" else en, ui(v, lang) if str(v).strip() == "NOT FOUND" else v)
+            for (en, ms), v in zip(_SPINE_KEYS, vals)]
     data = [[Paragraph(k,S["SpineK"]), _safe_para(str(v),S["SpineV"])] for k,v in rows]
     return _tbl(data,[4.5*cm,W-5*cm-4.5*cm],[
         ("BACKGROUND",(0,0),(-1,-1),BOX_BG),("BOX",(0,0),(-1,-1),.5,RULE),
@@ -2415,7 +2450,7 @@ def _comment_text(c: ParagraphComment, lang: str = "en") -> str:
     th  = f"\n\n{up('theory')}: {c.theory_needed}" if _has_content(c.theory_needed) else ""
     fw  = fw if _has_content(c.suggested_framework) else ""
     mt  = mt if _has_content(c.suggested_method) else ""
-    return (f"{sev} ThesisSifu Pro — §{c.subsection} {c.subsection_title}\n\n"
+    return (f"{sev} ThesisSifu Pro — {sec_tag(c.subsection, c.subsection_title)}\n\n"
             f"{up('issue')}: {c.issue}{gt}\n\n"
             f"{up('recommendation')}: {c.recommendation}"
             f"{lit}{th}{fw}{mt}{refs}")
@@ -2429,7 +2464,7 @@ def build_examiner_pdf(filename, audit_id, doc_type, clf, spine, examiner_text, 
     S = pdf_styles(); story = []
 
     type_label = TYPE_LABELS.get(doc_type,doc_type)
-    story.append(type_badge_table(S,type_label.upper(),TYPE_COLORS.get(doc_type,NAVY)))
+    story.append(type_badge_table(S,ui(type_label, lang).upper(),TYPE_COLORS.get(doc_type,NAVY)))
     story.append(Spacer(1,14))
     story.append(Paragraph(L("examiner_title", lang),S["Title"]))
     story.append(Paragraph("ThesisSifu Pro v4.2 — Alignment-Aware Multi-Agent Panel",S["Sub"]))
@@ -2443,7 +2478,7 @@ def build_examiner_pdf(filename, audit_id, doc_type, clf, spine, examiner_text, 
         ("Field",fi),("Institution",ins),
         ("Audit ID",audit_id),("Date",datetime.now().strftime("%d %B %Y, %H:%M")),
         ("Report","1 of 4 — Examiner Audit Report"),
-    ]))
+    ], lang))
     story.append(Spacer(1,10))
 
     story.append(Paragraph(L("spine", lang),S["SecHead"]))
@@ -2464,10 +2499,10 @@ def build_examiner_pdf(filename, audit_id, doc_type, clf, spine, examiner_text, 
 
     gt = align.golden_thread_score
     gt_color = {"STRONG":GREEN,"ACCEPTABLE":AMBER,"WEAK":RED,"BROKEN":RED}.get(gt, ACCENT)
-    story.append(vbanner(S,f"{L('golden_thread', lang)}: {gt}",gt_color,subtitle=L("align_score_sub", lang)))
+    story.append(vbanner(S,f"{L('golden_thread', lang)}: {ui(gt, lang)}",gt_color,subtitle=L("align_score_sub", lang)))
     story.append(Spacer(1,8))
     vl,vc = detect_verdict(examiner_text)
-    story.append(vbanner(S,vl,vc,subtitle=L("verdict_sub", lang))); story.append(Spacer(1,10)); story.append(HR())
+    story.append(vbanner(S,ui(vl.upper(), lang),vc,subtitle=L("verdict_sub", lang))); story.append(Spacer(1,10)); story.append(HR())
 
     for sec in parse_secs(examiner_text):
         bl = [Paragraph(sec["title"].upper(),S["SecHead"]),HR(c=ACCENT,t=.7,b=0,a=6)]
@@ -2490,7 +2525,7 @@ def build_examiner_pdf(filename, audit_id, doc_type, clf, spine, examiner_text, 
             snc=sum(1 for c in sub.comments if c.severity=="CRITICAL")
             snm=sum(1 for c in sub.comments if c.severity=="MODERATE")
             sns=len(sub.comments)-snc-snm
-            td.append([Paragraph(f"   §{sub.subsection_num} {_shorten(sub.title, 45)}",S["TblCSm"]),
+            td.append([Paragraph(f"   {sec_tag(sub.subsection_num, _shorten(sub.title, 45))}",S["TblCSm"]),
                        Paragraph(str(snc),S["TblCSm"]),Paragraph(str(snm),S["TblCSm"]),
                        Paragraph(str(sns),S["TblCSm"]),Paragraph(str(snc+snm+sns),S["TblCSm"])])
     cw = W-5*cm
@@ -2714,7 +2749,7 @@ def build_commentary_pdf(filename, audit_id, doc_type, clf, spine, chs, lang="en
         ("Author(s)",(au[:80]+"…") if len(au)>80 else au),
         ("Audit ID",audit_id),("Date",datetime.now().strftime("%d %B %Y, %H:%M")),
         ("Report","3 of 4 — Paragraph Commentary Log"),
-    ]))
+    ], lang))
     story.append(Spacer(1,10))
 
     all_c = [c for cs in chs for c in cs.comments]
@@ -2755,7 +2790,7 @@ def build_commentary_pdf(filename, audit_id, doc_type, clf, spine, chs, lang="en
 
             for sub in cs.subsections:
                 if not sub.comments: continue
-                story.append(Paragraph(f"§{sub.subsection_num} — {sub.title}",S["SubHead"]))
+                story.append(Paragraph(sec_tag(sub.subsection_num, sub.title),S["SubHead"]))
                 if sub.expected_purpose != _GENERIC_PURPOSE:   # don't print the placeholder
                     story.append(_safe_para(f"<i>{L('expected', lang)}: {sub.expected_purpose}</i>",S["Excerpt"]))
                 story.append(Spacer(1,4))
@@ -2764,7 +2799,7 @@ def build_commentary_pdf(filename, audit_id, doc_type, clf, spine, chs, lang="en
                     sc = SEV_COLORS.get(c.severity,ACCENT)
                     hdr_row = Table(
                         [[Paragraph(sev_label(c.severity, lang),S["Badge"]),Spacer(6,1),
-                          Paragraph(f"§{sub.subsection_num} Comment {i} | Page ~{c.page_estimate}",S["Meta"])]],
+                          Paragraph(f"{sec_tag(sub.subsection_num)} Comment {i} | Page ~{c.page_estimate}".strip(),S["Meta"])]],
                         colWidths=[2.2*cm,.4*cm,W-5*cm-2.6*cm])
                     hdr_row.setStyle(TableStyle([("BACKGROUND",(0,0),(0,0),sc),
                         ("TOPPADDING",(0,0),(-1,-1),4),("BOTTOMPADDING",(0,0),(-1,-1),4),
@@ -2826,7 +2861,7 @@ def build_alignment_pdf(filename, audit_id, doc_type, clf, spine, align, chs, la
     story.append(HR(c=NAVY,t=1.5,b=4,a=10))
     story.append(meta_box(S,[("Document",filename),("Audit ID",audit_id),
         ("Date",datetime.now().strftime("%d %B %Y, %H:%M")),
-        ("Report","4 of 4 — Structural Alignment Matrix")]))
+        ("Report","4 of 4 — Structural Alignment Matrix")], lang))
     story.append(Spacer(1,10))
 
     gt = align.golden_thread_score
@@ -2976,7 +3011,7 @@ def build_alignment_pdf(filename, audit_id, doc_type, clf, spine, align, chs, la
             snc=sum(1 for c in sub.comments if c.severity=="CRITICAL")
             snm=sum(1 for c in sub.comments if c.severity=="MODERATE")
             sns=len(sub.comments)-snc-snm
-            td.append([_safe_para(f"   §{sub.subsection_num} {_shorten(sub.title, 50)}",S["TblCSm"]),
+            td.append([_safe_para(f"   {sec_tag(sub.subsection_num, _shorten(sub.title, 50))}",S["TblCSm"]),
                        _safe_para('' if sub.expected_purpose == _GENERIC_PURPOSE else sub.expected_purpose[:120],S["TblCSm"]),
                        Paragraph(f'<font color="{RED.hexval()}">{snc}</font>' if snc else "0",S["TblCSm"]),
                        Paragraph(f'<font color="{AMBER.hexval()}">{snm}</font>' if snm else "0",S["TblCSm"]),
