@@ -114,7 +114,9 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"],
 # ── AI Clients ─────────────────────────────────────────────────
 gemini_client = None
 claude_client = None
-GEMINI_MODEL  = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")  # Google retires models for new keys: override here, not in code
+GEMINI_MODEL  = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")  # Google retires models for new keys: override here, not in code
+# Tried in order if the active model is retired/unavailable for this key (404 / NOT_FOUND).
+GEMINI_FALLBACKS = [m for m in os.environ.get("GEMINI_FALLBACKS", "gemini-3.5-flash,gemini-2.5-flash").split(",") if m.strip()]
 CLAUDE_MODEL  = "claude-sonnet-5"    # alignment + examiner (cross-chapter reasoning)
 CLAUDE_EFFORT = os.environ.get("CLAUDE_EFFORT", "high")
 
@@ -403,11 +405,32 @@ async def _gemini_json(prompt: str, context: str):
     """One Gemini call in JSON mode. Returns parsed JSON, or None on any failure."""
     if not gemini_client:
         return None
+    global GEMINI_MODEL
     raw = ""
     try:
-        r = await gemini_client.aio.models.generate_content(
-            model=GEMINI_MODEL, contents=prompt,
-            config={"response_mime_type": "application/json"})
+        try:
+            r = await gemini_client.aio.models.generate_content(
+                model=GEMINI_MODEL, contents=prompt,
+                config={"response_mime_type": "application/json"})
+        except Exception as e:
+            msg = str(e)
+            if not ("404" in msg or "NOT_FOUND" in msg):
+                raise
+            r = None
+            for alt in GEMINI_FALLBACKS:
+                if alt == GEMINI_MODEL:
+                    continue
+                try:
+                    r = await gemini_client.aio.models.generate_content(
+                        model=alt, contents=prompt,
+                        config={"response_mime_type": "application/json"})
+                except Exception:
+                    continue
+                print(f"[ThesisSifu] Gemini model {GEMINI_MODEL} unavailable; switched to {alt}")
+                GEMINI_MODEL = alt
+                break
+            if r is None:
+                raise
         raw = _gemini_text(r, context)
         if not raw:
             return None
@@ -1393,12 +1416,15 @@ section 1.7"). Never refer to the summaries above as documents — no "thesis sp
 The summaries above were extracted automatically and may be incomplete: a field reading
 NOT FOUND means the extraction missed it, NOT that the thesis lacks it. Only say something is
 missing from the thesis if the text you are reading shows that it is.
+Do not call a source "outdated" or "anachronistic" merely because it is older than the topic it
+discusses: older work is legitimate background, and only a claim presented as current practice
+that relies solely on dated evidence is a weakness.
 Return a JSON array; each element:
 {
   "para_excerpt": "first 80 characters of the paragraph, copied verbatim",
   "severity": "CRITICAL|MODERATE|SUGGESTION",
   "issue": "what is wrong AND why it matters to an examiner; name the exact claim, construct or RQ involved",
-  "golden_thread_link": "the cross-chapter link affected, e.g. 'RQ2 -> Ch3 instrument' or 'Ch1 gap -> Ch2 synthesis'; empty if none",
+  "golden_thread_link": "the cross-chapter link affected, in a short plain phrase a student can read, e.g. 'RQ2 and the Chapter 3 instrument'; no arrows, codes or construct tags; empty if none",
   "recommendation": "the concrete fix: what to add, remove or restructure, with a short example sentence or structure where useful",
   "literature_needed": "the kind of evidence needed (e.g. 'recent empirical studies on X among Y in Malaysia')",
   "search_query": "4-8 English keywords to find peer-reviewed literature supporting the fix; empty if no literature is needed",
@@ -2199,7 +2225,7 @@ def pdf_styles():
         "Footer":  S("Footer",fontName="Helvetica-Oblique",fontSize=8,leading=12,textColor=colors.HexColor("#999"),alignment=TA_CENTER),
         "Excerpt": S("Excerpt",fontName="Times-Italic",fontSize=9,leading=13,textColor=colors.HexColor("#555"),leftIndent=8),
         "Detail":  S("Detail",fontName="Times-Roman",fontSize=10,leading=15,textColor=BLACK,leftIndent=4),
-        "SpineV":  S("SpineV",fontName="Times-Roman",fontSize=10,leading=14,textColor=BLACK),
+        "SpineV":  S("SpineV",fontName="Times-Roman",fontSize=10,leading=14,textColor=BLACK,alignment=TA_LEFT),
         "SpineK":  S("SpineK",fontName="Helvetica-Bold",fontSize=10,leading=14,textColor=NAVY),
     }
 
@@ -2251,9 +2277,16 @@ _SPINE_KEYS = [
     ("Key Findings", "Dapatan Utama"), ("Conclusions", "Kesimpulan"),
 ]
 
+def _clip(text: str, limit: int) -> str:
+    """Shorten for display at a word boundary (never mid-word), with an ellipsis."""
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit(" ", 1)[0].rstrip(" ,;:.") + "…"
+
 def spine_box(S, spine: ThesisSpine, lang: str = "en"):
     vals = [
-        spine.title[:120], spine.discipline, spine.problem_statement[:300], spine.research_gap[:250],
+        _clip(spine.title, 160), spine.discipline, _clip(spine.problem_statement, 500), _clip(spine.research_gap, 500),
         _numbered(spine.research_questions, 6),
         _numbered(spine.research_objectives, 6),
         spine.theory_used, "; ".join(spine.variables[:10]) or "NOT FOUND",
@@ -2512,33 +2545,53 @@ def build_annotated_docx(content, filename, audit_id, chs, clf, lang="en") -> by
                     if c.get(qn('w:id')) is not None]
     cid = max(existing_ids)+1 if existing_ids else 0
 
-    lookup: dict[str,list] = {}
+    def _norm(t: str) -> str:
+        return re.sub(r"\s+", " ", re.sub(r"[…]|\.{3}", " ", t or "")).strip().lower()
+
+    paras = [(p, _norm(p.text)) for p in doc.paragraphs if len(p.text.strip()) >= 3]
+    long_paras = [(p, n) for p, n in paras if len(n) >= 30]
+
+    def _anchor(c):
+        """Find the paragraph a comment belongs to. Never returns None for a non-empty document,
+        so every comment in the report also appears in the Word file."""
+        ex = _norm(c.para_excerpt)
+        if ex:
+            probe = ex[:40]
+            for p, n in long_paras:                    # 1. excerpt appears in the paragraph
+                if probe in n:
+                    return p
+            ew = set(ex.split())
+            best, best_sc = None, 0.0
+            for p, n in long_paras:                    # 2. word overlap with the excerpt
+                sc = len(ew & set(n[:200].split())) / max(len(ew), 1)
+                if sc > best_sc:
+                    best, best_sc = p, sc
+            if best_sc >= 0.5:
+                return best
+        sec = (c.subsection or "").strip().lower()
+        title = _norm(c.subsection_title)
+        for p, n in paras:                             # 3. the subsection's own heading
+            if sec and n.startswith(sec) and (not title or title[:20] in n):
+                return p
+        for p, n in paras:                             # 4. heading by title alone
+            if title and len(n) < 150 and title in n:
+                return p
+        return long_paras[0][0] if long_paras else (paras[0][0] if paras else None)
+
+    placed = 0
     for cs in chs:
         for c in cs.comments:
-            key = c.para_excerpt[:50].lower().strip()
-            lookup.setdefault(key,[]).append(c)
-
-    matched = set()
-    for para in doc.paragraphs:
-        pt = para.text.strip()
-        if not pt or len(pt) < 30: continue
-        pkey = pt[:50].lower().strip()
-        best, best_sc = None, 0
-        for ekey, cmts in lookup.items():
-            aw = set(pkey.split()); bw = set(ekey.split())
-            sc = len(aw & bw) / max(len(aw),1)
-            if sc > best_sc and sc > 0.30:
-                best_sc = sc; best = (ekey, cmts)
-        if best:
-            for c in best[1]:
-                if id(c) in matched: continue
-                matched.add(id(c))
-                try:
-                    _insert_comment(doc, para, cid, "ThesisSifu Pro", _comment_text(c, lang), date_str)
-                    cid += 1
-                except Exception as e:
-                    print(f"[ThesisSifu] DOCX comment insert error {cid}: {e}")
-                    cid += 1
+            para = _anchor(c)
+            if para is None:
+                continue
+            try:
+                _insert_comment(doc, para, cid, "ThesisSifu Pro", _comment_text(c, lang), date_str)
+                placed += 1
+            except Exception as e:
+                print(f"[ThesisSifu] DOCX comment insert error {cid}: {e}")
+            cid += 1
+    total = sum(len(cs.comments) for cs in chs)
+    print(f"[ThesisSifu] DOCX comments placed: {placed}/{total}")
 
     hdr = doc.sections[0].header
     if hdr.paragraphs:
