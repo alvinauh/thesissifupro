@@ -2,8 +2,17 @@
 
 FastAPI service (`main.py`) that audits a thesis (PDF/DOCX) and returns a ZIP of four reports.
 Hosted on Railway (`web-production-88bb4.up.railway.app`); push to `main` → Railway redeploys.
-The website (repo `thesis-aid-hub`, `src/pages/ThesisSifuPro.tsx`) calls **`POST /audit`** (not the
-stream endpoint) and waits for the ZIP with no client-side timeout.
+The website (repo `thesis-aid-hub`, `src/pages/ThesisSifuPro.tsx`, `src/lib/proAudit.ts`) calls
+**`POST /audit/stream`** for progress events, then `GET /audit/download/{id}` for the ZIP. Every request
+carries the user's Supabase token (`Authorization: Bearer …`).
+
+## Auth and billing (`billing.py`)
+- The service verifies the Supabase token (`/auth/v1/user`), refuses to start an audit if the user has fewer
+  than `PRO_AUDIT_COST` credits (402), and **charges once, at download**, via the `spend_credits` RPC
+  (type `thesissifu_pro_audit`). A failed audit costs nothing; re-downloading the same audit is free.
+- A ZIP can only be downloaded by the user who ran the audit. Audit IDs are random (`SUP-` + 10 hex).
+- Limits: `MAX_UPLOAD_MB` (default 50) per file, one running audit per user.
+- The browser no longer deducts credits. Never re-add a client-side `spendCredits` for Pro or users get charged twice.
 
 ## Pipeline (v4.2)
 
@@ -32,6 +41,11 @@ model may only pick from records actually returned (validated by id), so every c
 |---|---|---|
 | `GEMINI_API_KEY` | yes | Gemini stages |
 | `ANTHROPIC_API_KEY` | yes | Alignment + examiner |
+| `SUPABASE_URL` | yes | Verifies tokens and charges credits. Same project as the website. Without it every audit returns 503. |
+| `SUPABASE_ANON_KEY` | yes | The public anon/publishable key (same value as the website's `VITE_SUPABASE_PUBLISHABLE_KEY`) |
+| `PRO_AUDIT_COST` | optional | Credits per audit (default 15; must match the price shown on the site) |
+| `PRO_REQUIRE_AUTH` | local only | `0` turns auth and billing off for local test runs. **Never set on Railway.** |
+| `MAX_UPLOAD_MB` | optional | Upload cap (default 50) |
 | `OPENALEX_API_KEY` | optional | Better literature (abstracts, relevance). Free key = $1/day ≈ 1,000 searches; up to 24 per audit. Without it, Crossref is used. |
 | `LITERATURE_MAILTO` | optional | Your email; puts Crossref requests in its faster "polite" pool |
 | `CLAUDE_EFFORT` | optional | `high` (default) / `medium` / `low` — lower is faster and cheaper |
@@ -40,10 +54,11 @@ model may only pick from records actually returned (validated by id), so every c
 Never commit keys; `.env` is gitignored.
 
 ## Endpoints
-- `POST /audit` — multipart `file` → ZIP (used by the website)
-- `POST /audit/stream` — SSE progress events (`progress`, `error`, `done`) + `: keepalive` comments; then
-  `GET /audit/download/{audit_id}` (kept 10 min)
-- `GET /health` — status, models, literature source
+All audit endpoints require `Authorization: Bearer <supabase access token>`.
+- `POST /audit/stream` — multipart `file`; SSE progress events (`progress`, `error`, `done`) + `: keepalive`
+  comments; then `GET /audit/download/{audit_id}` (kept 10 min, owner only, charges credits once)
+- `POST /audit` — multipart `file` → ZIP in one request (legacy; charges after success)
+- `GET /health` — status, models, literature source, auth state (`enabled` / `disabled` / `misconfigured`)
 
 ## Run locally
 ```
@@ -51,7 +66,13 @@ uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requi
 GEMINI_API_KEY=... ANTHROPIC_API_KEY=... .venv/bin/uvicorn main:app --reload --port 8000
 ```
 
+## Tests
+`pytest tests` — auth and billing with the pipeline and Supabase stubbed (no keys, no network).
+For local audit runs without a Supabase login: `PRO_REQUIRE_AUTH=0`.
+
 ## Before merging to `main`
+0. Set `SUPABASE_URL` and `SUPABASE_ANON_KEY` on Railway **before** the deploy, then deploy the website change
+   (`thesis-aid-hub`: sends the token, stops client-side charging) within minutes of the server.
 1. Deploy the branch to a Railway preview/staging service (not production).
 2. Audit one **BM** and one **English** thesis with real keys; read the four reports.
 3. Check total audit time — the site waits on one request, and stage 5 now runs after stage 4.

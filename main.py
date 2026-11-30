@@ -60,7 +60,7 @@ Returns:   application/zip
 
 from __future__ import annotations
 
-import io, os, re, json, asyncio, zipfile, hashlib, tempfile, traceback, base64
+import io, os, re, json, asyncio, zipfile, hashlib, tempfile, traceback, base64, uuid
 import urllib.request, urllib.parse
 from datetime import datetime
 from dataclasses import dataclass, field as dc_field
@@ -75,10 +75,12 @@ from docx.oxml import OxmlElement, parse_xml
 from docx.opc.part import XmlPart
 from docx.opc.packuri import PackURI
 
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, UploadFile, File, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.background import BackgroundTask
+
+import billing
 
 from reportlab.lib.pagesizes import A4
 from reportlab.lib import colors
@@ -3017,22 +3019,54 @@ async def _audit_pipeline(content: bytes, filename: str, audit_id: str):
 
 
 # ── Main endpoint ──────────────────────────────────────────────
-@app.post("/audit")
-async def audit_document(file: UploadFile = File(...)):
-    content  = await file.read()
-    filename = file.filename or "document"
+MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", 50))
+_ACTIVE_USERS: set[str] = set()   # one running audit per user
 
+
+def _new_audit_id() -> str:
+    # Random, not a hash of the content: two users uploading the same file must not share an ID
+    return "SUP-" + uuid.uuid4().hex[:10].upper()
+
+
+async def _read_upload(file: UploadFile) -> bytes:
+    """Read an upload, refusing anything over MAX_UPLOAD_MB."""
+    limit = MAX_UPLOAD_MB * 1024 * 1024
+    if file.size is not None and file.size > limit:
+        raise HTTPException(413, f"File too large (limit {MAX_UPLOAD_MB} MB).")
+    content = await file.read(limit + 1)
+    if len(content) > limit:
+        raise HTTPException(413, f"File too large (limit {MAX_UPLOAD_MB} MB).")
+    return content
+
+
+def _claim_user_slot(user: dict) -> None:
+    if user["id"] in _ACTIVE_USERS:
+        raise HTTPException(429, "You already have an audit running. Please wait for it to finish.")
+    _ACTIVE_USERS.add(user["id"])
+
+
+@app.post("/audit")
+async def audit_document(request: Request, file: UploadFile = File(...)):
+    user = await billing.require_user(request)
+    filename = file.filename or "document"
     if not filename.lower().endswith((".pdf",".docx")):
         raise HTTPException(400, "Only PDF and DOCX files are supported.")
+    await billing.ensure_credits(user)
+    content  = await _read_upload(file)
 
-    audit_id = "SUP-" + hashlib.md5(content).hexdigest()[:10].upper()
+    audit_id = _new_audit_id()
     print(f"[ThesisSifu] Starting audit {audit_id} for {filename}")
 
-    async with _get_audit_lock():
-        result = None
-        async for kind, data in _audit_pipeline(content, filename, audit_id):
-            if kind == "result":
-                result = data
+    _claim_user_slot(user)
+    try:
+        async with _get_audit_lock():
+            result = None
+            async for kind, data in _audit_pipeline(content, filename, audit_id):
+                if kind == "result":
+                    result = data
+    finally:
+        _ACTIVE_USERS.discard(user["id"])
+    await billing.charge_once(user, audit_id)   # charged only after a successful audit
 
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".zip")
     tmp.write(result["zip_bytes"]); tmp.close()
@@ -3082,7 +3116,7 @@ async def _await_with_keepalive(aw):
 
 
 @app.post("/audit/stream")
-async def audit_stream(file: UploadFile = File(...)):
+async def audit_stream(request: Request, file: UploadFile = File(...)):
     """SSE streaming audit endpoint.
     Returns a text/event-stream with progress events, then a 'done' event
     containing the audit_id. The client then fetches /audit/download/{audit_id}
@@ -3094,7 +3128,7 @@ async def audit_stream(file: UploadFile = File(...)):
       done      { audit_id: str, filename: str, comments: int }
     Comment lines (": keepalive") are sent during long stages.
     """
-    content  = await file.read()
+    user = await billing.require_user(request)
     filename = file.filename or "document"
 
     if not filename.lower().endswith((".pdf", ".docx")):
@@ -3102,9 +3136,15 @@ async def audit_stream(file: UploadFile = File(...)):
             yield _sse("error", {"message": "Only PDF and DOCX files are supported."})
         return StreamingResponse(_err(), media_type="text/event-stream")
 
-    audit_id = "SUP-" + hashlib.md5(content).hexdigest()[:10].upper()
+    await billing.ensure_credits(user)
+    content  = await _read_upload(file)
+    audit_id = _new_audit_id()
 
     async def _stream() -> AsyncGenerator[str, None]:
+        if user["id"] in _ACTIVE_USERS:
+            yield _sse("error", {"message": "You already have an audit running. Please wait for it to finish."})
+            return
+        _ACTIVE_USERS.add(user["id"])
         lock = _get_audit_lock()
         acquired = False
         agen = _audit_pipeline(content, filename, audit_id)
@@ -3129,7 +3169,7 @@ async def audit_stream(file: UploadFile = File(...)):
                     continue
                 # event == "result"
                 async with _get_result_lock():
-                    _RESULTS[audit_id] = data["zip_bytes"]
+                    _RESULTS[audit_id] = {"zip": data["zip_bytes"], "user_id": user["id"]}
 
                 async def _cleanup():
                     await asyncio.sleep(600)
@@ -3154,6 +3194,7 @@ async def audit_stream(file: UploadFile = File(...)):
                 pass
             if acquired:
                 lock.release()
+            _ACTIVE_USERS.discard(user["id"])
 
     return StreamingResponse(
         _stream(),
@@ -3167,12 +3208,16 @@ async def audit_stream(file: UploadFile = File(...)):
 
 
 @app.get("/audit/download/{audit_id}")
-async def audit_download(audit_id: str):
-    """Download the ZIP for a completed audit by audit_id."""
+async def audit_download(audit_id: str, request: Request):
+    """Download the ZIP for a completed audit. Only its owner can fetch it, and the
+    credits are charged here, once, so a failed audit never costs anything."""
+    user = await billing.require_user(request)
     async with _get_result_lock():
-        zip_bytes = _RESULTS.get(audit_id)
-    if not zip_bytes:
+        entry = _RESULTS.get(audit_id)
+    if not entry or entry["user_id"] != user["id"]:
         raise HTTPException(404, "Audit result not found or expired (results kept for 10 minutes).")
+    await billing.charge_once(user, audit_id)
+    zip_bytes = entry["zip"]
     return StreamingResponse(
         io.BytesIO(zip_bytes),
         media_type="application/zip",
@@ -3192,6 +3237,7 @@ async def health():
         "claude_available":      claude_client is not None,
         "claude_model":          CLAUDE_MODEL,
         "literature_source":     "openalex" if OPENALEX_API_KEY else "crossref",
+        "auth":                  billing.auth_status(),
         "version":               "4.2.1",
         "outputs": ["1_Examiner_Audit_Report.pdf","2_Annotated_Thesis.(docx|pdf)",
                     "3_Commentary_Report.pdf","4_Alignment_Matrix_Report.pdf"],
