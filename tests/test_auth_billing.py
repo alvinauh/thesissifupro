@@ -16,6 +16,8 @@ from fastapi.testclient import TestClient  # noqa: E402
 import billing  # noqa: E402
 import main  # noqa: E402
 
+REAL_PIPELINE = main._audit_pipeline  # the autouse stub replaces main._audit_pipeline
+
 TOKENS = {"tok-alice-" + "x" * 20: "alice", "tok-bob-" + "x" * 20: "bob"}
 CREDITS = {"alice": 30, "bob": 5}
 SPENT: list[tuple[str, int, str]] = []
@@ -156,3 +158,80 @@ def test_slot_released_after_audit():
 
 def test_health_reports_auth_state():
     assert client.get("/health").json()["auth"] == "enabled"
+
+
+def test_gemini_outage_aborts_without_a_report_or_charge(monkeypatch):
+    """If every Gemini call fails, the audit must error out, not ship an empty 'complete' report."""
+    import docx
+
+    class DeadGemini:
+        class aio:
+            class models:
+                @staticmethod
+                async def generate_content(**kw):
+                    raise RuntimeError("404 model retired")
+
+    monkeypatch.setattr(main, "gemini_client", DeadGemini)
+    monkeypatch.setattr(main, "_audit_pipeline", REAL_PIPELINE)
+    d = docx.Document()
+    for ch in ("CHAPTER 1 INTRODUCTION", "CHAPTER 2 LITERATURE REVIEW", "CHAPTER 3 METHODOLOGY"):
+        d.add_heading(ch, 1)
+        d.add_paragraph("This study examines how pupils learn to write. " * 20)
+    buf = io.BytesIO()
+    d.save(buf)
+    r = client.post("/audit/stream", files={"file": ("t.docx", buf.getvalue(), "application/octet-stream")},
+                    headers=auth("alice"))
+    assert "event: error" in r.text and "No credits were charged" in r.text
+    assert "event: done" not in r.text
+    assert SPENT == []
+
+
+# ── Report formatting ──────────────────────────────────────────
+
+def test_safe_para_keeps_line_breaks():
+    from reportlab.platypus import Paragraph  # noqa: F401
+    style = main.pdf_styles()["Body"]
+    p = main._safe_para("Issue: a<br/><br/><b>Recommendation:</b> b<br/>• item", style)
+    assert p.text.count("<br/>") == 3          # was 0: every <br/> used to be stripped
+    assert "<b>Recommendation:</b>" in p.text
+
+
+def test_safe_para_still_strips_unknown_tags():
+    style = main.pdf_styles()["Body"]
+    assert "<script" not in main._safe_para("x <script>y</script> z", style).text
+
+
+@pytest.mark.parametrize("v,expected", [("none", False), ("None.", False), ("N/A", False), ("", False),
+                                        (None, False), ("Malaysian curriculum guidelines", True)])
+def test_has_content(v, expected):
+    assert main._has_content(v) is expected
+
+
+def test_numbered_lists():
+    assert main._numbered([], 6) == "NOT FOUND"
+    assert main._numbered(["Only one?"], 6) == "Only one?"
+    assert main._numbered(["A?", "B?"], 6) == "1. A?<br/>2. B?"
+
+
+def test_comment_text_omits_empty_fields():
+    c = main.ParagraphComment(chapter=1, para_index=0, page_estimate=2, para_excerpt="x",
+                              subsection="1.2", subsection_title="Rationale", issue="I", recommendation="R",
+                              literature_needed="none", theory_needed="N/A", severity="MODERATE")
+    text = main._comment_text(c)
+    assert "ISSUE: I" in text and "RECOMMENDATION: R" in text
+    assert "LITERATURE" not in text and "THEORY" not in text
+
+
+def test_classify_document_survives_null_fields(monkeypatch):
+    import asyncio
+
+    async def fake_json(prompt, context):
+        return {"type": "PHD", "authors": None, "field": ["Education", "TESL"], "institution": "", "title": None}
+
+    monkeypatch.setattr(main, "_gemini_json", fake_json)
+    monkeypatch.setattr(main, "gemini_client", object())
+    clf = asyncio.run(main.classify_document("some thesis text"))
+    assert clf["type"] == "PHD"
+    assert clf["authors"] == "UNKNOWN" and clf["institution"] == "UNKNOWN" and clf["title"] == "UNKNOWN"
+    assert clf["field"] == "Education; TESL"
+    assert len(clf["authors"]) > 0        # the builder calls len() on this

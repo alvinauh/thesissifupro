@@ -114,7 +114,7 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"],
 # ── AI Clients ─────────────────────────────────────────────────
 gemini_client = None
 claude_client = None
-GEMINI_MODEL  = "gemini-2.5-flash"   # current stable model as of June 2026
+GEMINI_MODEL  = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")  # Google retires models for new keys: override here, not in code
 CLAUDE_MODEL  = "claude-sonnet-5"    # alignment + examiner (cross-chapter reasoning)
 CLAUDE_EFFORT = os.environ.get("CLAUDE_EFFORT", "high")
 
@@ -706,6 +706,8 @@ _BM_PURPOSE_ALIASES = [
     ("rumusan", "summary"), ("cadangan", "recommendation"),
 ]
 
+_GENERIC_PURPOSE = "Auditor should infer purpose from chapter context."
+
 def _purpose_for(title: str) -> str:
     t = title.lower()
     for k, v in _SUBSECTION_PURPOSE.items():
@@ -714,7 +716,7 @@ def _purpose_for(title: str) -> str:
     for bm, key in _BM_PURPOSE_ALIASES:
         if bm in t:
             return _SUBSECTION_PURPOSE[key]
-    return "Auditor should infer purpose from chapter context."
+    return _GENERIC_PURPOSE
 
 
 # ── Chapter roles + what examiners check in each ──────────────
@@ -1251,7 +1253,17 @@ async def classify_document(text: str) -> dict:
     d = await _gemini_json(prompt, "classify_document")
     if not isinstance(d, dict):
         return default
-    return {**default, **d}
+    # Gemini JSON isn't schema-enforced: a null/list/dict must not replace a safe default
+    # (a null author used to crash the report builder with len(None)).
+    out = dict(default)
+    for k, v in d.items():
+        if k == "signals":
+            out[k] = _flatten_to_list(v) or default["signals"]
+        elif k in default:
+            out[k] = _flatten_to_str(v).strip() or default[k]
+        else:
+            out[k] = v
+    return out
 
 
 # ── Stage 2b: Chapter digests (the golden-thread map) ─────────
@@ -2242,12 +2254,12 @@ _SPINE_KEYS = [
 def spine_box(S, spine: ThesisSpine, lang: str = "en"):
     vals = [
         spine.title[:120], spine.discipline, spine.problem_statement[:300], spine.research_gap[:250],
-        "; ".join(spine.research_questions[:6]) or "NOT FOUND",
-        "; ".join(spine.research_objectives[:6]) or "NOT FOUND",
+        _numbered(spine.research_questions, 6),
+        _numbered(spine.research_objectives, 6),
         spine.theory_used, "; ".join(spine.variables[:10]) or "NOT FOUND",
         spine.methodology, spine.sampling, spine.instrument, spine.analysis_technique,
-        "; ".join(spine.key_findings[:4]) or "NOT FOUND",
-        "; ".join(spine.conclusions[:4]) or "NOT FOUND",
+        _numbered(spine.key_findings, 4),
+        _numbered(spine.conclusions, 4),
     ]
     rows = [(ms if lang == "ms" else en, v) for (en, ms), v in zip(_SPINE_KEYS, vals)]
     data = [[Paragraph(k,S["SpineK"]), _safe_para(str(v),S["SpineV"])] for k,v in rows]
@@ -2298,7 +2310,8 @@ def _safe_para(text: str, style) -> "Paragraph":
     #    Keep only the tags ReportLab actually supports: b, i, u, br, font, super, sub
     allowed = {'b','i','u','br','font','super','sub','strike'}
     def _strip_bad_tags(m):
-        tag = m.group(1).lower().split()[0].lstrip('/')
+        # "<br/>" must read as "br": splitting on whitespace left "br/" and stripped every line break
+        tag = re.match(r'/?(\w+)', m.group(1)).group(1).lower()
         return m.group(0) if tag in allowed else ''
     text = re.sub(r'<(/?\w[^>]*)>', _strip_bad_tags, text)
     # 3. Balance remaining b/i tags — close any that were opened but not closed
@@ -2337,6 +2350,23 @@ def body2story(S, body):
             items.append(_safe_para(line, S["Body"]))
     return items
 
+_NONE_LIKE = {"", "none", "n/a", "na", "nil", "not applicable", "not required", "tiada", "tidak berkenaan"}
+
+def _has_content(v) -> bool:
+    """False for empty values and the model's 'none' / 'N/A' filler, so reports skip those lines."""
+    return str(v or "").strip().strip(".").lower() not in _NONE_LIKE
+
+
+def _numbered(items, limit: int) -> str:
+    """One item as plain text, several as a numbered list (one per line)."""
+    items = [str(i).strip() for i in items[:limit] if str(i).strip()]
+    if not items:
+        return "NOT FOUND"
+    if len(items) == 1:
+        return items[0]
+    return "<br/>".join(f"{n}. {t}" for n, t in enumerate(items, 1))
+
+
 def _comment_text(c: ParagraphComment, lang: str = "en") -> str:
     sev = f"[{sev_label(c.severity, lang)}]"
     up  = lambda k: L(k, lang).upper()
@@ -2348,12 +2378,14 @@ def _comment_text(c: ParagraphComment, lang: str = "en") -> str:
         refs = f"\n\n{up('verified_refs')}:" + "".join(
             f"\n• {r['citation']}" + (f" — {r['how_to_use']}" if r.get("how_to_use") else "")
             for r in c.references)
+    lit = f"\n\n{up('literature')}: {c.literature_needed}" if _has_content(c.literature_needed) else ""
+    th  = f"\n\n{up('theory')}: {c.theory_needed}" if _has_content(c.theory_needed) else ""
+    fw  = fw if _has_content(c.suggested_framework) else ""
+    mt  = mt if _has_content(c.suggested_method) else ""
     return (f"{sev} ThesisSifu Pro — §{c.subsection} {c.subsection_title}\n\n"
             f"{up('issue')}: {c.issue}{gt}\n\n"
-            f"{up('recommendation')}: {c.recommendation}\n\n"
-            f"{up('literature')}: {c.literature_needed}\n\n"
-            f"{up('theory')}: {c.theory_needed}"
-            f"{fw}{mt}{refs}")
+            f"{up('recommendation')}: {c.recommendation}"
+            f"{lit}{th}{fw}{mt}{refs}")
 
 
 # ── Output 1: Examiner Report PDF ─────────────────────────────
@@ -2671,7 +2703,8 @@ def build_commentary_pdf(filename, audit_id, doc_type, clf, spine, chs, lang="en
             for sub in cs.subsections:
                 if not sub.comments: continue
                 story.append(Paragraph(f"§{sub.subsection_num} — {sub.title}",S["SubHead"]))
-                story.append(_safe_para(f"<i>{L('expected', lang)}: {sub.expected_purpose}</i>",S["Excerpt"]))
+                if sub.expected_purpose != _GENERIC_PURPOSE:   # don't print the placeholder
+                    story.append(_safe_para(f"<i>{L('expected', lang)}: {sub.expected_purpose}</i>",S["Excerpt"]))
                 story.append(Spacer(1,4))
 
                 for i, c in enumerate(sub.comments,1):
@@ -2695,8 +2728,10 @@ def build_commentary_pdf(filename, audit_id, doc_type, clf, spine, chs, lang="en
                     esc = lambda x: str(x).replace('&','&amp;').replace('<','&lt;').replace('>','&gt;')
                     gt_line = (f'<br/><br/><b>{L("thread_link", lang)}:</b> {esc(c.golden_thread_link)}'
                                if c.golden_thread_link else "")
-                    fw_line = f'<br/><br/><b>{L("framework", lang)}:</b> {esc(c.suggested_framework)}' if c.suggested_framework else ""
-                    mt_line = f'<br/><br/><b>{L("method", lang)}:</b> {esc(c.suggested_method)}' if c.suggested_method else ""
+                    fw_line = f'<br/><br/><b>{L("framework", lang)}:</b> {esc(c.suggested_framework)}' if _has_content(c.suggested_framework) else ""
+                    mt_line = f'<br/><br/><b>{L("method", lang)}:</b> {esc(c.suggested_method)}' if _has_content(c.suggested_method) else ""
+                    lit_line = f'<br/><br/><b>{L("literature", lang)}:</b> {esc(c.literature_needed)}' if _has_content(c.literature_needed) else ""
+                    th_line = f'<br/><br/><b>{L("theory", lang)}:</b> {esc(c.theory_needed)}' if _has_content(c.theory_needed) else ""
                     ref_line = ""
                     if c.references:
                         ref_line = f'<br/><br/><b>{L("verified_refs", lang)}:</b>' + "".join(
@@ -2706,17 +2741,15 @@ def build_commentary_pdf(filename, audit_id, doc_type, clf, spine, chs, lang="en
                     detail_box = Table(
                         [[_safe_para(
                             f'<b>{L("issue", lang)}:</b> {esc(c.issue)}{gt_line}<br/><br/>'
-                            f'<b>{L("recommendation", lang)}:</b> {esc(c.recommendation)}<br/><br/>'
-                            f'<b>{L("literature", lang)}:</b> {esc(c.literature_needed)}<br/><br/>'
-                            f'<b>{L("theory", lang)}:</b> {esc(c.theory_needed)}'
-                            f'{fw_line}{mt_line}{ref_line}',S["Detail"])]],
+                            f'<b>{L("recommendation", lang)}:</b> {esc(c.recommendation)}'
+                            f'{lit_line}{th_line}{fw_line}{mt_line}{ref_line}',S["Detail"])]],
                         colWidths=[W-5*cm])
                     detail_box.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,-1),BOX_BG),
                         ("BOX",(0,0),(-1,-1),.4,RULE),("TOPPADDING",(0,0),(-1,-1),7),
                         ("BOTTOMPADDING",(0,0),(-1,-1),7),("LEFTPADDING",(0,0),(-1,-1),10),
                         ("RIGHTPADDING",(0,0),(-1,-1),10)]))
                     block = [hdr_row,excerpt_box,detail_box,Spacer(1,8)]
-                    story.append(KeepTogether(block[:2])); story.extend(block[2:])
+                    story.append(KeepTogether(block))   # header, excerpt and detail stay on one page
             story.append(Spacer(1,12)); story.append(HR())
 
     story.append(Spacer(1,6))
@@ -2891,7 +2924,7 @@ def build_alignment_pdf(filename, audit_id, doc_type, clf, spine, align, chs, la
             snm=sum(1 for c in sub.comments if c.severity=="MODERATE")
             sns=len(sub.comments)-snc-snm
             td.append([_safe_para(f"   §{sub.subsection_num} {_shorten(sub.title, 50)}",S["TblCSm"]),
-                       _safe_para(sub.expected_purpose[:120],S["TblCSm"]),
+                       _safe_para('' if sub.expected_purpose == _GENERIC_PURPOSE else sub.expected_purpose[:120],S["TblCSm"]),
                        Paragraph(f'<font color="{RED.hexval()}">{snc}</font>' if snc else "0",S["TblCSm"]),
                        Paragraph(f'<font color="{AMBER.hexval()}">{snm}</font>' if snm else "0",S["TblCSm"]),
                        Paragraph(str(sns),S["TblCSm"])])
@@ -2955,6 +2988,11 @@ async def _audit_pipeline(content: bytes, filename: str, audit_id: str):
     if spine.title == "UNKNOWN" and clf.get("title", "UNKNOWN") != "UNKNOWN":
         spine.title = clf["title"]
     digested = sum(1 for cs in chs if cs.digest)
+    if chs and digested == 0:
+        # Every Gemini call failed (retired model, bad key, quota, outage). Stop now: carrying on
+        # produces an empty report, spends the Claude stages on nothing, and would be charged for.
+        print(f"[ThesisSifu] ABORT: no chapter digests produced (Gemini model {GEMINI_MODEL} unavailable?)")
+        raise RuntimeError("The AI service is temporarily unavailable. No credits were charged. Please try again later.")
     print(f"[ThesisSifu] doc_type={doc_type} title={spine.title[:60]} digests={digested}/{len(chs)}")
     yield _progress("spine", f"Spine extracted — {len(spine.research_questions)} RQs found; "
                              f"golden-thread map built for {digested}/{len(chs)} chapters", 26)
