@@ -79,7 +79,17 @@ def stubs(monkeypatch):
 
 
 client = TestClient(main.app)
-FILE = {"file": ("thesis.docx", b"PK-fake", "application/octet-stream")}
+def _docx_bytes(extra=0, entries=1):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for i in range(entries):
+            z.writestr(f"word/part{i}.xml", "<x/>")
+        if extra:
+            z.writestr("word/media/big.bin", b"\0" * extra)
+    return buf.getvalue()
+
+
+FILE = {"file": ("thesis.docx", _docx_bytes(), "application/octet-stream")}
 
 
 def auth(name):
@@ -141,6 +151,38 @@ def test_upload_size_limit(monkeypatch):
     monkeypatch.setattr(main, "MAX_UPLOAD_MB", 0)
     r = client.post("/audit/stream", files=FILE, headers=auth("alice"))
     assert r.status_code == 413
+    assert SPENT == []
+
+
+def test_zip_bomb_docx_rejected(monkeypatch):
+    monkeypatch.setattr(main, "MAX_DOCX_UNZIPPED_MB", 1)
+    bomb = {"file": ("thesis.docx", _docx_bytes(extra=3 * 1024 * 1024), "application/octet-stream")}
+    r = client.post("/audit/stream", files=bomb, headers=auth("alice"))
+    assert r.status_code == 413
+    assert SPENT == []
+
+
+def test_docx_with_too_many_entries_rejected(monkeypatch):
+    monkeypatch.setattr(main, "MAX_DOCX_ENTRIES", 3)
+    many = {"file": ("thesis.docx", _docx_bytes(entries=10), "application/octet-stream")}
+    assert client.post("/audit/stream", files=many, headers=auth("alice")).status_code == 413
+
+
+def test_non_zip_docx_rejected():
+    bad = {"file": ("thesis.docx", b"PK-fake", "application/octet-stream")}
+    assert client.post("/audit/stream", files=bad, headers=auth("alice")).status_code == 400
+
+
+def test_corrupt_pdf_rejected():
+    bad = {"file": ("thesis.pdf", b"not a pdf", "application/pdf")}
+    assert client.post("/audit/stream", files=bad, headers=auth("alice")).status_code == 400
+
+
+def test_queue_full_refused_before_upload_is_read(monkeypatch):
+    monkeypatch.setattr(main, "MAX_PENDING_AUDITS", 2)
+    main._ACTIVE_USERS.update({"u1", "u2"})
+    r = client.post("/audit/stream", files=FILE, headers=auth("alice"))
+    assert r.status_code == 503
     assert SPENT == []
 
 

@@ -3154,14 +3154,51 @@ def _new_audit_id() -> str:
     return "SUP-" + uuid.uuid4().hex[:10].upper()
 
 
-async def _read_upload(file: UploadFile) -> bytes:
-    """Read an upload, refusing anything over MAX_UPLOAD_MB."""
+MAX_PENDING_AUDITS = int(os.environ.get("MAX_PENDING_AUDITS", 8))   # running + queued; each holds its upload in RAM
+MAX_DOCX_UNZIPPED_MB = int(os.environ.get("MAX_DOCX_UNZIPPED_MB", 300))
+MAX_DOCX_ENTRIES = 5000
+MAX_PDF_PAGES = int(os.environ.get("MAX_PDF_PAGES", 1500))
+
+
+def _check_capacity() -> None:
+    """Refuse new uploads while the queue is full, before the file is read into memory."""
+    if len(_ACTIVE_USERS) >= MAX_PENDING_AUDITS:
+        raise HTTPException(503, "The audit queue is full. Please try again in a few minutes.")
+
+
+def _guard_upload(content: bytes, filename: str) -> None:
+    """Reject decompression bombs and absurd page counts before any parser touches the file."""
+    fn = filename.lower()
+    if fn.endswith(".docx"):
+        try:
+            with zipfile.ZipFile(io.BytesIO(content)) as zf:
+                infos = zf.infolist()
+        except zipfile.BadZipFile:
+            raise HTTPException(400, "This is not a valid DOCX file.")
+        total = sum(i.file_size for i in infos)
+        if len(infos) > MAX_DOCX_ENTRIES or total > MAX_DOCX_UNZIPPED_MB * 1024 * 1024:
+            raise HTTPException(413, "This DOCX is too large when unpacked. Please remove large embedded files and retry.")
+    elif fn.endswith(".pdf"):
+        try:
+            with fitz.open(stream=content, filetype="pdf") as d:
+                pages = len(d)
+        except Exception:
+            raise HTTPException(400, "This is not a valid PDF file.")
+        if pages > MAX_PDF_PAGES:
+            raise HTTPException(413, f"This PDF has too many pages (limit {MAX_PDF_PAGES}).")
+
+
+async def _read_upload(file: UploadFile, filename: str = "") -> bytes:
+    """Read an upload, refusing anything over MAX_UPLOAD_MB or that looks like a bomb."""
+    _check_capacity()
     limit = MAX_UPLOAD_MB * 1024 * 1024
     if file.size is not None and file.size > limit:
         raise HTTPException(413, f"File too large (limit {MAX_UPLOAD_MB} MB).")
     content = await file.read(limit + 1)
     if len(content) > limit:
         raise HTTPException(413, f"File too large (limit {MAX_UPLOAD_MB} MB).")
+    if filename:
+        await asyncio.to_thread(_guard_upload, content, filename)
     return content
 
 
@@ -3178,7 +3215,7 @@ async def audit_document(request: Request, file: UploadFile = File(...)):
     if not filename.lower().endswith((".pdf",".docx")):
         raise HTTPException(400, "Only PDF and DOCX files are supported.")
     await billing.ensure_credits(user)
-    content  = await _read_upload(file)
+    content  = await _read_upload(file, filename)
 
     audit_id = _new_audit_id()
     print(f"[ThesisSifu] Starting audit {audit_id} for {filename}")
@@ -3263,7 +3300,7 @@ async def audit_stream(request: Request, file: UploadFile = File(...)):
         return StreamingResponse(_err(), media_type="text/event-stream")
 
     await billing.ensure_credits(user)
-    content  = await _read_upload(file)
+    content  = await _read_upload(file, filename)
     audit_id = _new_audit_id()
 
     async def _stream() -> AsyncGenerator[str, None]:
