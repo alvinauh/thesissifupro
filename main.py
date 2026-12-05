@@ -81,6 +81,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.background import BackgroundTask
 
 import billing
+from malay_names import is_malay_name
 
 from reportlab.lib.pagesizes import A4
 from reportlab.lib import colors
@@ -1647,6 +1648,9 @@ def format_citation(w: dict) -> str:
     """APA-style citation from a retrieved record."""
     def short(name: tuple) -> str:
         family, given = name
+        full = f"{given} {family}".strip()
+        if is_malay_name(full):  # Malay names have no surname: list in full, uninverted
+            return full
         initials = " ".join(p[0] + "." for p in re.split(r"[\s\-]+", given) if p)
         return f"{family}, {initials}".strip().rstrip(",")
     names = [short(a) for a in w.get("authors", []) if a and a[0]][:20]
